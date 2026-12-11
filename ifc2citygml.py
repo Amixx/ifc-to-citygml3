@@ -99,6 +99,8 @@ class CityGMLGenerator:
         # Track which elements were actually exported (not removed later)
         # This is a set of IFC elements that have valid geometry and are in the output
         self.exported_elements = set()
+        # (Building element, IfcBuilding) pairs, for steps that run after all elements are written
+        self.exported_buildings = []
 
         self._setup_georeferencing()
 
@@ -904,6 +906,7 @@ class CityGMLGenerator:
             # Create cityObjectMember and Building for this IfcBuilding
             member = etree.SubElement(root, f"{{{NSMAP['core']}}}cityObjectMember")
             building = etree.SubElement(member, f"{{{NSMAP['bldg']}}}Building", attrib={f"{{{NSMAP['gml']}}}id": f"UUID_{uuid.uuid4()}"})
+            self.exported_buildings.append((building, ifc_bldg))
 
             # Building metadata: name/description and property sets
             b_desc = getattr(ifc_bldg, 'Description', None)
@@ -1537,6 +1540,7 @@ class CityGMLGenerator:
                 if building_appearance_count > 0:
                     print(f"Total materials/appearances in this building: {building_appearance_count}")
                 
+        self._add_boundary_surfaces()
         tree = etree.ElementTree(root)
         tree.write(self.output_path, pretty_print=True, xml_declaration=True, encoding="UTF-8")
         print(f"Successfully wrote {self.output_path}")
@@ -1546,6 +1550,199 @@ class CityGMLGenerator:
         # Print offset information if any offset was applied
         if self.xoffset != 0.0 or self.yoffset != 0.0 or self.zoffset != 0.0:
             print(f"Offset applied: X={self.xoffset:.3f}, Y={self.yoffset:.3f}, Z={self.zoffset:.3f}")
+
+    def _add_boundary_surfaces(self):
+        """Give every Building LoD3 boundary surfaces made of the exterior parts of its constructive
+        elements' faces (--boundary-surfaces).
+
+        A face part is exterior where no other element or door or window lies in front of it, looking
+        along the face normal; wall faces may also look 45 degrees upwards, so a wall facing another
+        wing or a light-well wall still counts as exterior, and sloped or flat faces straight up or
+        down, so the underside of an eave counts too. Exterior parts are typed by orientation
+        and element: upward faces of floor slabs are OuterFloorSurface, other upward faces and roof
+        edges RoofSurface, vertical faces WallSurface; downward faces are GroundSurface on base
+        slabs, footings and piles and on non-roof elements up to the ground floor (the lowest storey
+        with Elevation >= 0), and OuterCeilingSurface elsewhere, such as under roof overhangs."""
+        if not getattr(self, 'boundary_surfaces', False):
+            return
+        import shapely
+        import ifcopenshell.util.placement
+
+        gml, core, bldg, con = (f"{{{NSMAP[k]}}}" for k in ("gml", "core", "bldg", "con"))
+        eps = 0.002
+        ifc_by_id = {gml_id: element for element, gml_id in self.element_gml_ids.items()}
+
+        def triangles(feature):
+            # Only the feature's own geometry, not that of its fillings.
+            rings = [pos.text.split() for prop in feature
+                     if prop.tag in (f"{core}lod3Solid", f"{core}lod3MultiSurface")
+                     for pos in prop.iter(f"{gml}posList")]
+            rings = [np.array(r, dtype=float).reshape(-1, 3) for r in rings]
+            return np.array([r[:3] for r in rings if len(r) == 4]).reshape(-1, 3, 3)
+
+        def role(element):
+            kind = ifcopenshell.util.element.get_predefined_type(element)
+            parent = ifcopenshell.util.element.get_aggregate(element)
+            if element.is_a("IfcRoof") or (parent is not None and parent.is_a("IfcRoof")) \
+                    or (element.is_a("IfcSlab") and kind == "ROOF"):
+                return "roof"
+            if element.is_a("IfcFooting") or element.is_a("IfcPile") \
+                    or (element.is_a("IfcSlab") and kind == "BASESLAB"):
+                return "base"
+            if element.is_a("IfcSlab") and kind in ("FLOOR", "LANDING"):
+                return "floor"
+            return "other"
+
+        def opening(feature):
+            # A door or window blocks the view through its opening as a rectangle in its mid-plane.
+            points = triangles(feature).reshape(-1, 3)
+            if len(points) < 3:
+                return None
+            centre = points.mean(axis=0)
+            _, axes = np.linalg.eigh(np.cov((points - centre).T))
+            a, b = axes[:, 2], axes[:, 1]
+            pa, pb = (points - centre) @ a, (points - centre) @ b
+            corners = [centre + a * u + b * v for u, v in
+                       ((pa.min(), pb.min()), (pa.max(), pb.min()), (pa.max(), pb.max()), (pa.min(), pb.max()))]
+            return np.array([[corners[0], corners[1], corners[2]], [corners[0], corners[2], corners[3]]])
+
+        def clip_front(tri, dist):
+            points = []
+            for i in range(3):
+                p, q = tri[i], tri[(i + 1) % 3]
+                sp, sq = dist[i] - eps, dist[(i + 1) % 3] - eps
+                if sp > 0:
+                    points.append(p)
+                if (sp > 0) != (sq > 0):
+                    points.append(p + sp / (sp - sq) * (q - p))
+            return points
+
+        for building, ifc_bldg in self.exported_buildings:
+            tris, owners, roles = [], [], []
+            for feature in building.iter(f"{bldg}BuildingConstructiveElement"):
+                element = ifc_by_id.get(feature.get(f"{gml}id"))
+                own = triangles(feature)
+                if element is None or not len(own):
+                    continue
+                # Signed volume < 0: the mesh faces inwards.
+                local = own - own.reshape(-1, 3).mean(axis=0)
+                if np.einsum('ij,ij->i', local[:, 0], np.cross(local[:, 1], local[:, 2])).sum() < 0:
+                    own = own[:, ::-1]
+                tris.append(own)
+                owners += [len(roles)] * len(own)
+                roles.append(role(element))
+            if not tris:
+                continue
+            tris = np.concatenate(tris)
+            owners = np.array(owners)
+            blockers = [r for r in (opening(f) for f in building.iter(f"{con}Door", f"{con}Window")) if r is not None]
+            occluders = np.concatenate([tris, *blockers]) if blockers else tris
+
+            storeys = [s for s in ifcopenshell.util.element.get_decomposition(ifc_bldg) if s.is_a("IfcBuildingStorey")]
+            above = sorted((s for s in storeys if (s.Elevation or 0) >= 0), key=lambda s: s.Elevation or 0)
+            ground_floor = None
+            if above and above[0].ObjectPlacement:
+                z = ifcopenshell.util.placement.get_local_placement(above[0].ObjectPlacement)[2][3]
+                unit = ifcopenshell.util.unit.calculate_unit_scale(self.model)
+                ground_floor = self.transform_vertex([0.0, 0.0, z * unit])[2]
+
+            cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+            size = np.linalg.norm(cross, axis=1)
+            keep = size > 1e-6
+            normals = np.zeros_like(cross)
+            normals[keep] = cross[keep] / size[keep, None]
+            offsets = np.einsum('ij,ij->i', normals, tris[:, 0])
+            # One face per element and plane.
+            faces = {}
+            for i in np.flatnonzero(keep):
+                key = (owners[i], *np.round(normals[i] * 100).astype(int), round(offsets[i] * 100))
+                faces.setdefault(key, []).append(i)
+
+            surfaces = {name: [] for name in ("GroundSurface", "WallSurface", "RoofSurface",
+                                              "OuterCeilingSurface", "OuterFloorSurface")}
+            for members in faces.values():
+                normal = cross[members].sum(axis=0)
+                normal /= np.linalg.norm(normal)
+                origin = tris[members[0], 0]
+                helper = np.array([0.0, 0.0, 1.0]) if abs(normal[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+                eu = np.cross(helper, normal)
+                eu /= np.linalg.norm(eu)
+                ev = np.cross(normal, eu)
+                to_plane = lambda p: np.stack([(p - origin) @ eu, (p - origin) @ ev], axis=-1)
+                face = shapely.union_all(shapely.polygons(to_plane(tris[members]))).buffer(0)
+                if face.is_empty:
+                    continue
+                directions = [normal]
+                vertical = abs(normal[2]) <= 0.17
+                if vertical:
+                    level = np.array([normal[0], normal[1], 0.0])
+                    tilted = level / np.linalg.norm(level) + np.array([0.0, 0.0, 1.0])
+                    directions.append(tilted / np.linalg.norm(tilted))
+                else:
+                    # The underside of an eave faces the wall below it but is seen from straight below.
+                    directions.append(np.array([0.0, 0.0, np.sign(normal[2])]))
+                (fu0, fv0, fu1, fv1) = face.bounds
+                exposed = []
+                for direction in directions:
+                    dist = (occluders - origin) @ normal
+                    front = (dist > eps).any(axis=1)
+                    shifted = occluders - (dist / (direction @ normal))[..., None] * direction
+                    uv = to_plane(shifted)
+                    low, high = uv.min(axis=1), uv.max(axis=1)
+                    near = front & (low[:, 0] < fu1) & (high[:, 0] > fu0) & (low[:, 1] < fv1) & (high[:, 1] > fv0)
+                    whole = near & (dist > eps).all(axis=1)
+                    flat = uv[whole]
+                    covers = list(shapely.polygons(np.concatenate([flat, flat[:, :1]], axis=1))) if len(flat) else []
+                    for k in np.flatnonzero(near & ~whole):
+                        points = clip_front(occluders[k], dist[k])
+                        if len(points) < 3:
+                            continue
+                        points = np.array(points)
+                        points = points - (((points - origin) @ normal) / (direction @ normal))[:, None] * direction
+                        covers.append(shapely.Polygon(to_plane(points)))
+                    covers = [c for c in covers if c.is_valid and c.area > 1e-6]
+                    exposed.append(face.difference(shapely.union_all(covers)) if covers else face)
+                visible = shapely.union_all(exposed)
+                for part in shapely.get_parts(visible):
+                    if part.geom_type != "Polygon" or part.area < 1e-3:
+                        continue
+                    part = shapely.geometry.polygon.orient(part.simplify(0.001), 1.0)
+                    if part.is_empty or part.geom_type != "Polygon":
+                        continue
+                    rings = [np.array(r.coords) for r in (part.exterior, *part.interiors)]
+                    rings = [origin + r[:, :1] * eu + r[:, 1:2] * ev for r in rings]
+                    kind = roles[owners[members[0]]]
+                    if normal[2] > 0.17:
+                        name = "OuterFloorSurface" if kind in ("floor", "base") else "RoofSurface"
+                    elif normal[2] < -0.17:
+                        low_enough = ground_floor is None or rings[0][:, 2].max() <= ground_floor + 0.05
+                        name = "GroundSurface" if kind == "base" or (kind != "roof" and low_enough) \
+                            else "OuterCeilingSurface"
+                    else:
+                        name = "RoofSurface" if kind == "roof" else "WallSurface"
+                    surfaces[name].append((rings, part.area))
+
+            boundaries = []
+            for name, polygons in surfaces.items():
+                if not polygons:
+                    continue
+                boundary = etree.Element(f"{core}boundary")
+                surface = etree.SubElement(boundary, f"{con}{name}", attrib={f"{gml}id": f"UUID_{uuid.uuid4()}"})
+                lod3 = etree.SubElement(surface, f"{core}lod3MultiSurface")
+                multi = etree.SubElement(lod3, f"{gml}MultiSurface", attrib={
+                    f"{gml}id": f"UUID_{uuid.uuid4()}", "srsName": self.srs_name, "srsDimension": "3"})
+                for rings, _ in polygons:
+                    polygon = etree.SubElement(etree.SubElement(multi, f"{gml}surfaceMember"), f"{gml}Polygon",
+                                               attrib={f"{gml}id": f"UUID_{uuid.uuid4()}"})
+                    for number, ring in enumerate(rings):
+                        side = etree.SubElement(polygon, f"{gml}exterior" if number == 0 else f"{gml}interior")
+                        pos = etree.SubElement(etree.SubElement(side, f"{gml}LinearRing"), f"{gml}posList")
+                        pos.text = " ".join(f"{c:.3f}" for c in ring.ravel())
+                boundaries.append(boundary)
+                print(f"{name}: {len(polygons)} polygons, {sum(a for _, a in polygons):.1f} m2")
+            # AbstractSpace's boundaries precede the AbstractConstruction and Building properties.
+            at = next((i for i, child in enumerate(building) if child.tag.startswith((bldg, con))), len(building))
+            building[at:at] = boundaries
 
     def _list_unmapped_doors_windows(self, unmapped_doors_windows):
         """
@@ -1652,11 +1849,13 @@ if __name__ == "__main__":
     parser.add_argument("--xoffset", type=float, default=0.0, help="Offset to shift the model in X direction (applied after georeferencing)")
     parser.add_argument("--yoffset", type=float, default=0.0, help="Offset to shift the model in Y direction (applied after georeferencing)")
     parser.add_argument("--zoffset", type=float, default=0.0, help="Offset to shift the model in Z direction (applied after georeferencing)")
+    parser.add_argument("--boundary-surfaces", action="store_true", help="Give each Building LoD3 Ground-, Wall-, Roof-, OuterCeiling- and OuterFloorSurfaces made of the parts of its element faces visible from outside (needs shapely)")
     args = parser.parse_args()
 
     input_path = args.input_ifc
     output_path = args.output if args.output else os.path.splitext(input_path)[0] + ".gml"
 
     converter = CityGMLGenerator(input_path, output_path, no_references=args.no_references, reorient_shells=args.reorient_shells, no_properties=args.no_properties, georef_oktoberfest=args.georef_oktoberfest, list_unmapped_doors_windows=args.list_unmapped_doors_and_windows, unrelated_doors_windows_in_dummy_bce=args.unrelated_doors_and_windows_in_dummy_bce, no_generic_attribute_sets=args.no_generic_attribute_sets, pset_names_as_prefixes=args.pset_names_as_prefixes, no_storeys=args.no_storeys, no_appearances=args.no_appearances, xoffset=args.xoffset, yoffset=args.yoffset, zoffset=args.zoffset)
+    converter.boundary_surfaces = args.boundary_surfaces
     converter.generate()
     
