@@ -1661,8 +1661,10 @@ class CityGMLGenerator:
                 if building_appearance_count > 0:
                     print(f"Total materials/appearances in this building: {building_appearance_count}")
                 
+        self._set_building_function(root)
+        self._number_gml_ids(root)
         tree = etree.ElementTree(root)
-        tree.write(self.output_path, pretty_print=True, xml_declaration=True, encoding="UTF-8")
+        tree.write(self.output_path, pretty_print=not getattr(self, 'compact', False), xml_declaration=True, encoding="UTF-8")
         print(f"Successfully wrote {self.output_path}")
         # If georeference override was requested, print the exact coordinates used
         if getattr(self, 'georef_oktoberfest', False):
@@ -1670,6 +1672,41 @@ class CityGMLGenerator:
         # Print offset information if any offset was applied
         if self.xoffset != 0.0 or self.yoffset != 0.0 or self.zoffset != 0.0:
             print(f"Offset applied: X={self.xoffset:.3f}, Y={self.yoffset:.3f}, Z={self.zoffset:.3f}")
+
+    def _set_building_function(self, root):
+        """Give every Building the bldg:function code of --building-function."""
+        function = getattr(self, 'building_function', None)
+        if not function:
+            return
+        bldg = f"{{{NSMAP['bldg']}}}"
+        for building in root.iter(f"{bldg}Building"):
+            # AbstractBuilding's class, function and usage come before its other properties
+            at = next((i for i, child in enumerate(building) if child.tag.startswith(bldg)), len(building))
+            function_el = etree.Element(f"{bldg}function")
+            function_el.text = function
+            building.insert(at, function_el)
+
+    def _number_gml_ids(self, root):
+        """Replace the random gml:ids by --gml-id-prefix and a number in document order, so the same IFC
+        gives the same file, and update every reference to them."""
+        prefix = getattr(self, 'gml_id_prefix', None)
+        if not prefix:
+            return
+        gml_id = f"{{{NSMAP['gml']}}}id"
+        href = f"{{{NSMAP['xlink']}}}href"
+        ids = {}
+        for element in root.iter():
+            old = element.get(gml_id)
+            if old is not None:
+                ids[old] = f"{prefix}{len(ids) + 1}"
+                element.set(gml_id, ids[old])
+        for element in root.iter():
+            ref = element.get(href)
+            if ref and ref.startswith("#"):
+                element.set(href, "#" + ids[ref[1:]])
+        for target in root.iter(f"{{{NSMAP['app']}}}target"):
+            if target.text and target.text.startswith("#"):
+                target.text = "#" + ids[target.text[1:]]
 
     def _list_unmapped_doors_windows(self, unmapped_doors_windows):
         """
@@ -1776,11 +1813,17 @@ if __name__ == "__main__":
     parser.add_argument("--xoffset", type=float, default=0.0, help="Offset to shift the model in X direction (applied after georeferencing)")
     parser.add_argument("--yoffset", type=float, default=0.0, help="Offset to shift the model in Y direction (applied after georeferencing)")
     parser.add_argument("--zoffset", type=float, default=0.0, help="Offset to shift the model in Z direction (applied after georeferencing)")
+    parser.add_argument("--building-function", help="bldg:function code for every Building, e.g. an AdV code such as 31001_3062")
+    parser.add_argument("--gml-id-prefix", help="Number gml:ids in document order with this prefix (e.g. AF_) instead of random UUIDs")
+    parser.add_argument("--compact", action="store_true", help="Write the XML without indentation")
     args = parser.parse_args()
 
     input_path = args.input_ifc
     output_path = args.output if args.output else os.path.splitext(input_path)[0] + ".gml"
 
     converter = CityGMLGenerator(input_path, output_path, no_references=args.no_references, reorient_shells=args.reorient_shells, no_properties=args.no_properties, georef_oktoberfest=args.georef_oktoberfest, list_unmapped_doors_windows=args.list_unmapped_doors_and_windows, unrelated_doors_windows_in_dummy_bce=args.unrelated_doors_and_windows_in_dummy_bce, no_generic_attribute_sets=args.no_generic_attribute_sets, pset_names_as_prefixes=args.pset_names_as_prefixes, no_storeys=args.no_storeys, no_appearances=args.no_appearances, xoffset=args.xoffset, yoffset=args.yoffset, zoffset=args.zoffset)
+    converter.building_function = args.building_function
+    converter.gml_id_prefix = args.gml_id_prefix
+    converter.compact = args.compact
     converter.generate()
     
