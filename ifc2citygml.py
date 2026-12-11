@@ -1797,6 +1797,7 @@ class CityGMLGenerator:
                 key = (owners[i], *np.round(normals[i] * 100).astype(int), round(offsets[i] * 100))
                 faces.setdefault(key, []).append(i)
 
+            dropped = [0.0]
             surfaces = {name: [] for name in ("GroundSurface", "WallSurface", "RoofSurface",
                                               "OuterCeilingSurface", "OuterFloorSurface")}
             for members in faces.values():
@@ -1842,24 +1843,69 @@ class CityGMLGenerator:
                     covers = [c for c in covers if c.is_valid and c.area > 1e-6]
                     exposed.append(face.difference(shapely.union_all(covers)) if covers else face)
                 visible = shapely.union_all(exposed)
+
+                def rounded(part, retry=True):
+                    # Written in mm, so drop points within 1.5 mm of the previous one (validators snap at 1 mm)
+                    # and check the ring again in its plane.
+                    # A 5 mm grid in the plane merges edges that nearly touch, which validators triangulate badly.
+                    snapped = shapely.set_precision(part.simplify(0.01), 0.005)
+                    if snapped.geom_type != "Polygon":
+                        return [piece for polygon in shapely.get_parts(snapped) if polygon.geom_type == "Polygon"
+                                for piece in rounded(polygon, retry)]
+                    part = shapely.geometry.polygon.orient(snapped, 1.0)
+                    if part.is_empty or part.area < 1e-3:
+                        return []
+                    rings = []
+                    for number, r in enumerate((part.exterior, *part.interiors)):
+                        kept = []
+                        for point in np.round(origin + np.array(r.coords)[:-1, :1] * eu + np.array(r.coords)[:-1, 1:2] * ev, 3):
+                            if not kept or np.linalg.norm(point - kept[-1]) > 0.0015:
+                                kept.append(point)
+                        while len(kept) > 1 and np.linalg.norm(kept[0] - kept[-1]) <= 0.0015:
+                            kept.pop()
+                        # Simplification keeps a ring's start point even when it lies on a straight edge.
+                        changed = True
+                        while changed and len(kept) > 3:
+                            changed = False
+                            for i in range(len(kept)):
+                                a, p, b = kept[i - 1], kept[i], kept[(i + 1) % len(kept)]
+                                if np.linalg.norm(np.cross(b - a, p - a)) / max(np.linalg.norm(b - a), 1e-9) < 0.005:
+                                    del kept[i]
+                                    changed = True
+                                    break
+                        xyz = np.array(kept)
+                        if len(xyz) < 3:
+                            if number == 0:
+                                return []
+                            continue
+                        rings.append(np.vstack([xyz, xyz[:1]]))
+                    flat = shapely.Polygon(to_plane(rings[0]), [to_plane(r) for r in rings[1:]])
+                    # Slivers under 1 cm wide tilt when rounded and fail planarity checks.
+                    if flat.is_valid and flat.buffer(-0.005).is_empty:
+                        dropped[0] += part.area
+                        return []
+                    if flat.is_valid and flat.area >= 1e-3:
+                        return [(rings, flat.area)]
+                    if not retry:
+                        dropped[0] += part.area
+                        return []
+                    return [piece for fixed in shapely.get_parts(shapely.make_valid(flat))
+                            if fixed.geom_type == "Polygon" for piece in rounded(fixed, retry=False)]
+
                 for part in shapely.get_parts(visible):
                     if part.geom_type != "Polygon" or part.area < 1e-3:
                         continue
-                    part = shapely.geometry.polygon.orient(part.simplify(0.001), 1.0)
-                    if part.is_empty or part.geom_type != "Polygon":
-                        continue
-                    rings = [np.array(r.coords) for r in (part.exterior, *part.interiors)]
-                    rings = [origin + r[:, :1] * eu + r[:, 1:2] * ev for r in rings]
-                    kind = roles[owners[members[0]]]
-                    if normal[2] > 0.17:
-                        name = "OuterFloorSurface" if kind in ("floor", "base") else "RoofSurface"
-                    elif normal[2] < -0.17:
-                        low_enough = ground_floor is None or rings[0][:, 2].max() <= ground_floor + 0.05
-                        name = "GroundSurface" if kind == "base" or (kind != "roof" and low_enough) \
-                            else "OuterCeilingSurface"
-                    else:
-                        name = "RoofSurface" if kind == "roof" else "WallSurface"
-                    surfaces[name].append((rings, part.area))
+                    for rings, area in rounded(part):
+                        kind = roles[owners[members[0]]]
+                        if normal[2] > 0.17:
+                            name = "OuterFloorSurface" if kind in ("floor", "base") else "RoofSurface"
+                        elif normal[2] < -0.17:
+                            low_enough = ground_floor is None or rings[0][:, 2].max() <= ground_floor + 0.05
+                            name = "GroundSurface" if kind == "base" or (kind != "roof" and low_enough) \
+                                else "OuterCeilingSurface"
+                        else:
+                            name = "RoofSurface" if kind == "roof" else "WallSurface"
+                        surfaces[name].append((rings, area))
 
             boundaries = []
             for name, polygons in surfaces.items():
@@ -1879,6 +1925,7 @@ class CityGMLGenerator:
                         pos.text = " ".join(f"{c:.3f}" for c in ring.ravel())
                 boundaries.append(boundary)
                 print(f"{name}: {len(polygons)} polygons, {sum(a for _, a in polygons):.1f} m2")
+            print(f"Left out {dropped[0]:.3f} m2 of slivers under 1 cm wide or polygons invalid when written in mm")
             # AbstractSpace's boundaries precede the AbstractConstruction and Building properties.
             at = next((i for i, child in enumerate(building) if child.tag.startswith((bldg, con))), len(building))
             building[at:at] = boundaries
