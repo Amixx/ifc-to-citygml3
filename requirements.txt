@@ -11,3 +11,5 @@ lxml
 numpy
 
 lark
+# Polygon clipping for --boundary-surfaces
+shapely
