@@ -258,6 +258,58 @@ class CityGMLGenerator:
             value *= ifcopenshell.util.unit.get_unit_scale(unit)
         return value, uom
 
+    def _space_quantity(self, space, name, kind):
+        """Return an IfcSpace base quantity (e.g. kind 'Volume') in SI units as text, or None."""
+        # Qto_SpaceBaseQuantities is the IFC4 name; some exporters write BaseQuantities
+        for qto_name in ("Qto_SpaceBaseQuantities", "BaseQuantities"):
+            for rel in getattr(space, 'IsDefinedBy', []):
+                qto = rel.RelatingPropertyDefinition if rel.is_a("IfcRelDefinesByProperties") else None
+                if qto is None or not qto.is_a("IfcElementQuantity") or qto.Name != qto_name:
+                    continue
+                for quantity in qto.Quantities:
+                    if quantity.Name != name or not quantity.is_a("IfcQuantity" + kind) or quantity[3] is None:
+                        continue
+                    unit = ifcopenshell.util.unit.get_property_unit(quantity, self.model)
+                    if unit is not None and unit.UnitType == kind.upper() + "UNIT":
+                        return repr(quantity[3] * ifcopenshell.util.unit.get_unit_scale(unit))
+        return None
+
+    def _add_room_volumes_and_areas(self, room_elem, space):
+        """Add gross and net core:volume and core:area (floor area) from the IfcSpace base quantities."""
+        for prop_name, kind, quantities in (
+            ("volume", "Volume", (("GrossVolume", "gross"), ("NetVolume", "net"))),
+            ("area", "Area", (("GrossFloorArea", "gross"), ("NetFloorArea", "net"))),
+        ):
+            uom = "m3" if kind == "Volume" else "m2"
+            qualified = "QualifiedVolume" if kind == "Volume" else "QualifiedArea"
+            for quantity_name, type_code in quantities:
+                value = self._space_quantity(space, quantity_name, kind)
+                if value is None:
+                    continue
+                prop = etree.SubElement(room_elem, f"{{{NSMAP['core']}}}{prop_name}")
+                q_elem = etree.SubElement(prop, f"{{{NSMAP['core']}}}{qualified}")
+                v_elem = etree.SubElement(q_elem, f"{{{NSMAP['core']}}}{prop_name}", attrib={"uom": uom})
+                v_elem.text = value
+                t_elem = etree.SubElement(q_elem, f"{{{NSMAP['core']}}}typeOf{kind}")
+                t_elem.text = type_code
+
+    def _add_room_usage_and_height(self, room_elem, space):
+        """Add bldg:usage from Pset_SpaceOccupancyRequirements.OccupancyType and bldg:roomHeight from the base quantity Height."""
+        occupancy = ifcopenshell.util.element.get_pset(space, "Pset_SpaceOccupancyRequirements", "OccupancyType")
+        if isinstance(occupancy, str) and occupancy.strip():
+            usage = etree.SubElement(room_elem, f"{{{NSMAP['bldg']}}}usage")
+            usage.text = occupancy
+        height = self._space_quantity(space, "Height", "Length")
+        if height is not None:
+            prop = etree.SubElement(room_elem, f"{{{NSMAP['bldg']}}}roomHeight")
+            rh = etree.SubElement(prop, f"{{{NSMAP['bldg']}}}RoomHeight")
+            # The IFC Height base quantity is measured from the slab below to the slab above
+            etree.SubElement(rh, f"{{{NSMAP['bldg']}}}highReference").text = "bottomOfSlabAbove"
+            etree.SubElement(rh, f"{{{NSMAP['bldg']}}}lowReference").text = "topOfSlabBelow"
+            etree.SubElement(rh, f"{{{NSMAP['bldg']}}}status").text = "measured"
+            value = etree.SubElement(rh, f"{{{NSMAP['bldg']}}}value", attrib={"uom": "m"})
+            value.text = height
+
     def _add_generic_attribute(self, parent, attr_name, attr_value):
         """Helper method to add a generic attribute directly to parent element."""
         gen_attr_container = etree.SubElement(parent, f"{{{NSMAP['core']}}}genericAttribute")
@@ -1407,6 +1459,9 @@ class CityGMLGenerator:
                     
                     # Add generic attributes (after appearance)
                     self.add_properties(room_elem, elem)
+
+                    # Add volumes and floor areas (after generic attributes, before geometry)
+                    self._add_room_volumes_and_areas(room_elem, elem)
                     
                     # Output geometry (after generic attributes)
                     if polygons:
@@ -1438,6 +1493,9 @@ class CityGMLGenerator:
 
                     class_elem = etree.SubElement(room_elem, f"{{{NSMAP['bldg']}}}class")
                     class_elem.text = 'IfcSpace'
+
+                    # Add usage and room height (after class)
+                    self._add_room_usage_and_height(room_elem, elem)
                 print()
 
             # --- Process BuildingFurniture types (after BuildingRoom for schema validation) ---
