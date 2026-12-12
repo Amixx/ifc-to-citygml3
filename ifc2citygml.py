@@ -1659,6 +1659,7 @@ class CityGMLGenerator:
                 faces.setdefault(key, []).append(i)
 
             dropped = [0.0]
+            planes = {}
             surfaces = {name: [] for name in ("GroundSurface", "WallSurface", "RoofSurface",
                                               "OuterCeilingSurface", "OuterFloorSurface")}
             for members in faces.values():
@@ -1704,6 +1705,29 @@ class CityGMLGenerator:
                     covers = [c for c in covers if c.is_valid and c.area > 1e-6]
                     exposed.append(face.difference(shapely.union_all(covers)) if covers else face)
                 visible = shapely.union_all(exposed)
+
+                kind = roles[owners[members[0]]]
+                for part in shapely.get_parts(visible):
+                    if part.geom_type != "Polygon" or part.area < 1e-3:
+                        continue
+                    if normal[2] > 0.17:
+                        name = "OuterFloorSurface" if kind in ("floor", "base") else "RoofSurface"
+                    elif normal[2] < -0.17:
+                        top = (origin + np.array(part.exterior.coords) @ np.stack([eu, ev]))[:, 2].max()
+                        low_enough = ground_floor is None or top <= ground_floor + 0.05
+                        name = "GroundSurface" if kind == "base" or (kind != "roof" and low_enough) \
+                            else "OuterCeilingSurface"
+                    else:
+                        name = "RoofSurface" if kind == "roof" else "WallSurface"
+                    # One polygon per surface type and plane: pieces of different elements in the same
+                    # plane, such as neighbouring base slabs and the walls standing on them, are joined.
+                    key = (name, *np.round(normal * 100).astype(int), round(origin @ normal * 100))
+                    plane = planes.setdefault(key, (normal, origin, eu, ev, []))
+                    into = lambda r: (origin + np.array(r.coords) @ np.stack([eu, ev]) - plane[1]) @ np.stack([plane[2], plane[3]]).T
+                    plane[4].append(shapely.Polygon(into(part.exterior), [into(r) for r in part.interiors]))
+
+            for (name, *_), (normal, origin, eu, ev, parts) in planes.items():
+                to_plane = lambda p: np.stack([(p - origin) @ eu, (p - origin) @ ev], axis=-1)
 
                 def rounded(part, retry=True):
                     # Written in mm, so drop points within 1.5 mm of the previous one (validators snap at 1 mm)
@@ -1753,20 +1777,13 @@ class CityGMLGenerator:
                     return [piece for fixed in shapely.get_parts(shapely.make_valid(flat))
                             if fixed.geom_type == "Polygon" for piece in rounded(fixed, retry=False)]
 
-                for part in shapely.get_parts(visible):
+                # Gaps under 1 cm between the pieces close.
+                joined = shapely.union_all([part.buffer(0) for part in parts])
+                joined = joined.buffer(0.005, join_style="mitre").buffer(-0.005, join_style="mitre")
+                for part in shapely.get_parts(joined):
                     if part.geom_type != "Polygon" or part.area < 1e-3:
                         continue
-                    for rings, area in rounded(part):
-                        kind = roles[owners[members[0]]]
-                        if normal[2] > 0.17:
-                            name = "OuterFloorSurface" if kind in ("floor", "base") else "RoofSurface"
-                        elif normal[2] < -0.17:
-                            low_enough = ground_floor is None or rings[0][:, 2].max() <= ground_floor + 0.05
-                            name = "GroundSurface" if kind == "base" or (kind != "roof" and low_enough) \
-                                else "OuterCeilingSurface"
-                        else:
-                            name = "RoofSurface" if kind == "roof" else "WallSurface"
-                        surfaces[name].append((rings, area))
+                    surfaces[name].extend(rounded(part))
 
             boundaries = []
             for name, polygons in surfaces.items():
